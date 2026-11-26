@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 1 Behavior Tree mission executive using py_trees and py_trees_ros."""
+"""Phase 1 & 2 Behavior Tree mission executive using py_trees and py_trees_ros."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 from action_msgs.msg import GoalStatus
 from fetchbot_interfaces.msg import TargetDetection
 from fetchbot_interfaces.srv import GetNextFrontier
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 import py_trees
 import py_trees_ros
@@ -24,19 +24,36 @@ def _elapsed_sec(node: Node, start_time: Time) -> float:
 
 
 class ApproachTargetBranch(py_trees.behaviour.Behaviour):
-    """Phase 2 drop-in hook: returns FAILURE unless a target is detected."""
+    """Latches a detected target pose, navigates to it via Nav2, and holds once fetched."""
 
-    def __init__(self, name: str = 'ApproachTargetBranch') -> None:
+    def __init__(
+        self,
+        name: str = 'ApproachTargetBranch',
+        nav_timeout_sec: float = 60.0,
+    ) -> None:
         super().__init__(name=name)
         self.node: Node | None = None
         self._sub = None
+        self._action_client: ActionClient | None = None
         self._latest_detection: TargetDetection | None = None
-        self._logged_detection: bool = False
+        self._latched_pose: PoseStamped | None = None
+        self._latched_label: str = ''
+        self._target_fetched: bool = False
+        self._fetched_logged: bool = False
+        self._waiting_logged: bool = False
+
+        self._send_goal_future = None
+        self._goal_handle = None
+        self._result_future = None
+        self._start_time: Time | None = None
+        self._nav_timeout_sec = nav_timeout_sec
 
         self.blackboard = self.attach_blackboard_client(name=name)
         self.blackboard.register_key(key='target_detected', access=py_trees.common.Access.WRITE)
         self.blackboard.register_key(key='target_label', access=py_trees.common.Access.WRITE)
         self.blackboard.register_key(key='target_pose', access=py_trees.common.Access.WRITE)
+        self.blackboard.register_key(key='target_fetched', access=py_trees.common.Access.READ)
+        self.blackboard.register_key(key='target_fetched', access=py_trees.common.Access.WRITE)
 
     def setup(self, **kwargs: Any) -> None:
         self.node = kwargs['node']
@@ -46,29 +63,144 @@ class ApproachTargetBranch(py_trees.behaviour.Behaviour):
             self._on_target_detection,
             10,
         )
+        self._action_client = ActionClient(
+            self.node,
+            NavigateToPose,
+            '/navigate_to_pose',
+        )
 
     def _on_target_detection(self, msg: TargetDetection) -> None:
         self._latest_detection = msg
 
+    def _reset_nav_state(self, clear_latch: bool = False) -> None:
+        self._send_goal_future = None
+        self._goal_handle = None
+        self._result_future = None
+        self._start_time = None
+        self._waiting_logged = False
+        if clear_latch:
+            self._latched_pose = None
+            self._latched_label = ''
+
     def update(self) -> py_trees.common.Status:
-        if self._latest_detection is None or not self._latest_detection.detected:
-            self._logged_detection = False
-            self.blackboard.target_detected = False
+        assert self.node is not None and self._action_client is not None
+
+        if self._target_fetched:
+            self.blackboard.target_fetched = True
+            return py_trees.common.Status.SUCCESS
+
+        if self._latched_pose is None:
+            if self._latest_detection is None or not self._latest_detection.detected:
+                self.blackboard.target_detected = False
+                return py_trees.common.Status.FAILURE
+
+            self._latched_pose = self._latest_detection.pose
+            self._latched_label = self._latest_detection.label
+            self.blackboard.target_detected = True
+            self.blackboard.target_label = self._latched_label
+            self.blackboard.target_pose = self._latched_pose
+
+            pos = self._latched_pose.pose.position
+            self.node.get_logger().info(
+                f'Target "{self._latched_label}" detected at '
+                f'({pos.x:.2f}, {pos.y:.2f}); latching pose and preempting exploration.'
+            )
+
+        # Phase 1: send latched target pose to Nav2
+        if self._send_goal_future is None and self._goal_handle is None:
+            if not self._action_client.server_is_ready():
+                if not self._waiting_logged:
+                    self.node.get_logger().info(
+                        'Waiting for /navigate_to_pose action server to approach target...'
+                    )
+                    self._waiting_logged = True
+                return py_trees.common.Status.RUNNING
+
+            self._waiting_logged = False
+            goal_msg = NavigateToPose.Goal()
+            goal_msg.pose = self._latched_pose
+            self._send_goal_future = self._action_client.send_goal_async(goal_msg)
+            self._start_time = self.node.get_clock().now()
+            pos = self._latched_pose.pose.position
+            self.node.get_logger().info(
+                f'Approaching target "{self._latched_label}" at ({pos.x:.2f}, {pos.y:.2f}).'
+            )
+            return py_trees.common.Status.RUNNING
+
+        # Phase 2: await goal acceptance
+        if self._goal_handle is None and self._send_goal_future is not None:
+            if not self._send_goal_future.done():
+                if (
+                    self._start_time is not None
+                    and _elapsed_sec(self.node, self._start_time) > self._nav_timeout_sec
+                ):
+                    self.node.get_logger().warn('Target approach goal response timed out.')
+                    self._reset_nav_state(clear_latch=True)
+                    return py_trees.common.Status.FAILURE
+                return py_trees.common.Status.RUNNING
+
+            try:
+                goal_handle = self._send_goal_future.result()
+            except Exception as exc:  # noqa: BLE001
+                self.node.get_logger().warn(f'Target approach send_goal failed: {exc}')
+                self._reset_nav_state(clear_latch=True)
+                return py_trees.common.Status.FAILURE
+
+            self._send_goal_future = None
+            if goal_handle is None or not goal_handle.accepted:
+                self.node.get_logger().warn('Target approach goal rejected by Nav2.')
+                self._reset_nav_state(clear_latch=True)
+                return py_trees.common.Status.FAILURE
+
+            self._goal_handle = goal_handle
+            self._result_future = goal_handle.get_result_async()
+            return py_trees.common.Status.RUNNING
+
+        # Phase 3: monitor Nav2 target approach result
+        if self._result_future is not None and self._result_future.done():
+            try:
+                wrapped_result = self._result_future.result()
+            except Exception as exc:  # noqa: BLE001
+                self.node.get_logger().warn(f'Target approach result error: {exc}')
+                self._reset_nav_state(clear_latch=True)
+                return py_trees.common.Status.FAILURE
+
+            self._reset_nav_state(clear_latch=False)
+            if wrapped_result is not None and wrapped_result.status == GoalStatus.STATUS_SUCCEEDED:
+                self._target_fetched = True
+                self.blackboard.target_fetched = True
+                if not self._fetched_logged:
+                    self.node.get_logger().info('TARGET FETCHED! Mission complete.')
+                    self._fetched_logged = True
+                return py_trees.common.Status.SUCCESS
+
+            status_code = wrapped_result.status if wrapped_result is not None else -1
+            self.node.get_logger().warn(
+                f'Target approach failed with Nav2 status={status_code}; releasing latch.'
+            )
+            self._reset_nav_state(clear_latch=True)
             return py_trees.common.Status.FAILURE
 
-        self.blackboard.target_detected = True
-        self.blackboard.target_label = self._latest_detection.label
-        self.blackboard.target_pose = self._latest_detection.pose
-
-        if not self._logged_detection and self.node is not None:
-            pos = self._latest_detection.pose.pose.position
-            self.node.get_logger().info(
-                f'Target "{self._latest_detection.label}" detected at '
-                f'({pos.x:.2f}, {pos.y:.2f}); preempting exploration.'
+        if (
+            self._start_time is not None
+            and _elapsed_sec(self.node, self._start_time) > self._nav_timeout_sec
+        ):
+            self.node.get_logger().warn(
+                f'Target approach timed out after {self._nav_timeout_sec:.1f} s.'
             )
-            self._logged_detection = True
+            if self._goal_handle is not None:
+                self._goal_handle.cancel_goal_async()
+            self._reset_nav_state(clear_latch=True)
+            return py_trees.common.Status.FAILURE
 
-        return py_trees.common.Status.SUCCESS
+        return py_trees.common.Status.RUNNING
+
+    def terminate(self, new_status: py_trees.common.Status) -> None:
+        if new_status == py_trees.common.Status.INVALID and self._goal_handle is not None:
+            if self.node is not None:
+                self.node.get_logger().info('Canceling active target approach goal.')
+            self._goal_handle.cancel_goal_async()
+            self._reset_nav_state(clear_latch=False)
 
 
 class RequestFrontier(py_trees.behaviour.Behaviour):
@@ -420,11 +552,15 @@ def create_mission_tree(
         ('target_detected', False),
         ('target_label', ''),
         ('target_pose', None),
+        ('target_fetched', False),
     ):
         init_client.register_key(key=key, access=py_trees.common.Access.WRITE)
         setattr(init_client, key, value)
 
-    approach_target = ApproachTargetBranch(name='ApproachTargetBranch')
+    approach_target = ApproachTargetBranch(
+        name='ApproachTargetBranch',
+        nav_timeout_sec=nav_timeout_sec,
+    )
     explore_sequence = py_trees.composites.Sequence(
         name='ExploreFrontiers',
         memory=True,

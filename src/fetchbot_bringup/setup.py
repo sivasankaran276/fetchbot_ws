@@ -20,6 +20,10 @@ setup(
             os.path.join('share', package_name, 'rviz'),
             glob(os.path.join('rviz', '*.rviz')),
         ),
+        (
+            os.path.join('share', package_name, 'models'),
+            glob(os.path.join('models', '*.sdf')),
+        ),
     ],
     install_requires=['setuptools'],
     zip_safe=True,

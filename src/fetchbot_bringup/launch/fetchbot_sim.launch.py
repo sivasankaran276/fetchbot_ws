@@ -27,6 +27,8 @@ def generate_launch_description() -> LaunchDescription:
     fetchbot_bringup_dir = get_package_share_directory('fetchbot_bringup')
 
     rviz_config_file = os.path.join(fetchbot_bringup_dir, 'rviz', 'fetchbot.rviz')
+    red_target_sdf = os.path.join(fetchbot_bringup_dir, 'models', 'red_target.sdf')
+    blue_distractor_sdf = os.path.join(fetchbot_bringup_dir, 'models', 'blue_distractor.sdf')
 
     set_tb3_model = SetEnvironmentVariable('TURTLEBOT3_MODEL', 'waffle_pi')
 
@@ -66,10 +68,54 @@ def generate_launch_description() -> LaunchDescription:
         parameters=[{'use_sim_time': use_sim_time_bool}],
     )
 
+    spawn_red_target = Node(
+        package='gazebo_ros',
+        executable='spawn_entity.py',
+        name='spawn_red_target',
+        output='screen',
+        arguments=[
+            '-entity', 'red_target',
+            '-file', red_target_sdf,
+            '-x', '1.6',
+            '-y', '-0.5',
+            '-z', '0.15',
+        ],
+    )
+
+    spawn_blue_distractor = Node(
+        package='gazebo_ros',
+        executable='spawn_entity.py',
+        name='spawn_blue_distractor',
+        output='screen',
+        arguments=[
+            '-entity', 'blue_distractor',
+            '-file', blue_distractor_sdf,
+            '-x', '-1.5',
+            '-y', '0.6',
+            '-z', '0.15',
+        ],
+    )
+
+    delayed_target_spawners = TimerAction(
+        period=5.0,
+        actions=[
+            spawn_red_target,
+            spawn_blue_distractor,
+        ],
+    )
+
     frontier_detector_node = Node(
         package='fetchbot_core',
         executable='frontier_detector',
         name='frontier_detector',
+        output='screen',
+        parameters=[{'use_sim_time': use_sim_time_bool}],
+    )
+
+    target_detector_node = Node(
+        package='fetchbot_core',
+        executable='target_detector',
+        name='target_detector',
         output='screen',
         parameters=[{'use_sim_time': use_sim_time_bool}],
     )
@@ -86,6 +132,7 @@ def generate_launch_description() -> LaunchDescription:
         period=10.0,
         actions=[
             frontier_detector_node,
+            target_detector_node,
             mission_bt_node,
         ],
     )
@@ -97,5 +144,6 @@ def generate_launch_description() -> LaunchDescription:
         slam_launch,
         nav2_launch,
         rviz_node,
+        delayed_target_spawners,
         delayed_fetchbot_nodes,
     ])

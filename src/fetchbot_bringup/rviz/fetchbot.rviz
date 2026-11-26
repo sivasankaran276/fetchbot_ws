@@ -8,6 +8,7 @@ Panels:
         - /Map1
         - /LaserScan1
         - /Frontiers1
+        - /TargetMarker1
         - /GlobalPlan1
         - /Camera1
       Splitter Ratio: 0.5
@@ -154,6 +155,19 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /fetchbot/frontiers
       Value: true
+    - Class: rviz_default_plugins/Marker
+      Enabled: true
+      Name: TargetMarker
+      Namespaces:
+        {}
+      Topic:
+        Depth: 5
+        Durability Policy: Volatile
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /fetchbot/target_marker
+      Value: true
     - Alpha: 1
       Buffer Length: 1
       Class: rviz_default_plugins/Path
@@ -204,6 +218,7 @@ Visualization Manager:
         Map: true
         RobotModel: true
         TF: true
+        TargetMarker: true
       Zoom Factor: 1
   Enabled: true
   Global Options:

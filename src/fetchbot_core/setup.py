@@ -21,6 +21,7 @@ setup(
         'console_scripts': [
             'frontier_detector = fetchbot_core.frontier_detector:main',
             'mission_bt = fetchbot_core.mission_bt:main',
+            'target_detector = fetchbot_core.target_detector:main',
         ],
     },
 )
